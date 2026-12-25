@@ -8,6 +8,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from veil_loader import load_module
@@ -293,3 +294,40 @@ def test_chromatic_router_defers_xtts_and_llm_when_comfy_busy(tmp_path: Path, mo
     r_stat = client.get("/api/router/status")
     assert r_stat.status_code == 200
     assert "configured" in r_stat.json()
+
+
+@pytest.mark.parametrize("status_payload", [None, [], {}, {"holder": []}, {"holder": "unknown"}])
+def test_configured_router_with_unverified_gpu_holder_defers_both_backends(
+    tmp_path: Path, monkeypatch, status_payload,
+) -> None:
+    monkeypatch.setenv("VEIL_ROUTER_URL", "http://127.0.0.1:8795")
+    monkeypatch.setenv("VEIL_TTS_URL", "http://127.0.0.1:8793")
+    monkeypatch.setenv("VEIL_LLM_BACKEND", "openai")
+
+    class StatusResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(status_payload).encode("utf-8")
+
+    def fake_open(req, **kwargs):
+        assert req.full_url == "http://127.0.0.1:8795/status"
+        if status_payload is None:
+            raise TimeoutError("Router status timed out")
+        return StatusResponse()
+
+    monkeypatch.setattr(TTS_MOD.urllib.request, "urlopen", fake_open)
+    adapter = TTS_MOD.VeilTTSAdapter(queue_path=tmp_path / "tts_queue.jsonl")
+    voice = adapter.synthesize("mira", "Hello", queue=False)
+    llm = LLM_MOD.generate_agent_output("mira", "Hello")
+
+    assert voice["mode"] == "synthetic_wav"
+    assert voice["deferred_by_router"] is True
+    assert voice["router_holder"] == "unknown"
+    assert llm["fallback"] is True
+    assert llm["deferred_by_router"] is True
+    assert llm["router_holder"] == "unknown"

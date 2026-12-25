@@ -211,7 +211,11 @@ def check_router_status(router_url: str | None = None, timeout: float = 1.5) -> 
         req = urllib.request.Request(f"{resolved}/status", headers=request_headers())
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        holder = str(data.get("holder") or "unknown")
+        if not isinstance(data, dict):
+            raise ValueError("Router status must be a JSON object")
+        holder = data.get("holder")
+        if not isinstance(holder, str) or not holder.strip():
+            holder = "unknown"
         comfy_list = data.get("comfy") or []
         comfy_busy = holder in ("comfy", "mixed") or any(
             isinstance(item, dict)
@@ -231,7 +235,7 @@ def check_router_status(router_url: str | None = None, timeout: float = 1.5) -> 
             "comfy_busy": comfy_busy,
             "status": data,
         }
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         return {
             "configured": True,
             "ok": False,
@@ -250,12 +254,15 @@ def generate_agent_output(
 ) -> dict:
     """Generate agent output via Ollama or LM Studio (OpenAI-compatible).
 
-    Defers to deterministic fallback when Chromatic Router reports ComfyUI busy,
-    or if neither local LLM backend is reachable.
+    Uses deterministic fallback when a configured Router cannot verify the
+    GPU holder, reports ComfyUI busy, or neither local LLM backend is reachable.
     """
     router = check_router_status()
-    if router.get("ok") and (router.get("comfy_busy") or router.get("holder") in ("comfy", "mixed")):
-        holder = router.get("holder", "comfy")
+    holder = router["holder"]
+    if router["configured"] and (not router["ok"] or holder == "unknown" or router["comfy_busy"]):
+        reason = "Router could not verify the GPU holder"
+        if router["ok"] and router["comfy_busy"]:
+            reason = "Router reports ComfyUI is busy"
         fallback = _FALLBACK_TEMPLATE.format(agent_title=agent_id.title())
         return {
             "output": fallback,
@@ -263,7 +270,7 @@ def generate_agent_output(
             "fallback": True,
             "deferred_by_router": True,
             "router_holder": holder,
-            "error": f"Deferred live LLM: Chromatic Router reports GPU held by {holder}",
+            "error": f"Deferred live LLM: {reason}",
         }
 
     system = load_system_prompt(agent_id)

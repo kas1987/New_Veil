@@ -145,19 +145,26 @@ class VeilTTSAdapter:
         return {aid: self.get_profile(aid, veil_state=veil_state) for aid in self.voices}
 
     def check_router_status(self, timeout: float = 1.5) -> dict[str, Any]:
-        router_url = _validated_router_url(self._explicit_router_url)
-        if not router_url:
+        raw = self._explicit_router_url
+        if raw is None:
+            raw = os.environ.get("VEIL_ROUTER_URL", "")
+        if not raw.strip():
             return {
                 "configured": False,
                 "ok": False,
                 "holder": "unconfigured",
                 "comfy_busy": False,
             }
-        req = urllib.request.Request(f"{router_url}/status")
         try:
+            router_url = _validated_router_url(raw)
+            req = urllib.request.Request(f"{router_url}/status")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            holder = str(data.get("holder") or "unknown")
+            if not isinstance(data, dict):
+                raise ValueError("Router status must be a JSON object")
+            holder = data.get("holder")
+            if not isinstance(holder, str) or not holder.strip():
+                holder = "unknown"
             comfy_list = data.get("comfy") or []
             comfy_busy = holder in ("comfy", "mixed") or any(
                 isinstance(item, dict)
@@ -177,11 +184,11 @@ class VeilTTSAdapter:
                 "comfy_busy": comfy_busy,
                 "status": data,
             }
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             return {
                 "configured": True,
                 "ok": False,
-                "base_url": router_url,
+                "base_url": raw,
                 "holder": "unknown",
                 "comfy_busy": False,
                 "error": str(exc),
@@ -263,14 +270,14 @@ class VeilTTSAdapter:
         }
 
         router = self.check_router_status()
-        deferred_by_router = bool(
-            router.get("ok") and (router.get("comfy_busy") or router.get("holder") in ("comfy", "mixed"))
+        comfy_busy = router["ok"] and router["comfy_busy"]
+        deferred_by_router = router["configured"] and (
+            not router["ok"] or router["holder"] == "unknown" or comfy_busy
         )
         live_resp: dict[str, Any] | None = None
-        if deferred_by_router:
-            if _validated_tts_url(self._explicit_url):
-                self.unload()
-        else:
+        if comfy_busy:
+            self.unload()
+        elif not deferred_by_router:
             live_resp = self._submit_live(live_payload)
 
         audio_url: str | None = None
