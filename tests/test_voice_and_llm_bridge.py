@@ -331,3 +331,112 @@ def test_configured_router_with_unverified_gpu_holder_defers_both_backends(
     assert llm["fallback"] is True
     assert llm["deferred_by_router"] is True
     assert llm["router_holder"] == "unknown"
+
+
+def _router_status_opener(holder: str, comfy_state: str = "idle"):
+    class StatusResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            busy = comfy_state == "busy"
+            return json.dumps(
+                {
+                    "holder": holder,
+                    "released": holder == "idle",
+                    "comfy": [
+                        {
+                            "name": "art",
+                            "state": comfy_state,
+                            "running": 1 if busy else 0,
+                            "pending": 0,
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+
+    def fake_open(req, **kwargs):
+        url = str(req.full_url)
+        if url.endswith("/status"):
+            return StatusResponse()
+        if url.endswith("/unload"):
+            class UnloadResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def read(self) -> bytes:
+                    return json.dumps({"loaded": False}).encode("utf-8")
+
+            return UnloadResponse()
+        raise AssertionError(f"Unexpected GPU call while holder={holder}: {req.full_url}")
+
+    return fake_open
+
+
+@pytest.mark.parametrize("holder", ["training", "lmstudio", "ollama", "mixed"])
+def test_router_defers_live_calls_on_non_idle_or_cross_holder(
+    tmp_path: Path, monkeypatch, holder: str
+) -> None:
+    monkeypatch.setenv("VEIL_ROUTER_URL", "http://127.0.0.1:8795")
+    monkeypatch.setenv("VEIL_TTS_URL", "http://127.0.0.1:8793")
+    monkeypatch.setenv("VEIL_LLM_BACKEND", "openai")
+    fake_open = _router_status_opener(holder)
+    monkeypatch.setattr(TTS_MOD.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(LLM_MOD.urllib.request, "urlopen", fake_open)
+
+    adapter = TTS_MOD.VeilTTSAdapter(queue_path=tmp_path / "tts_queue.jsonl")
+    voice = adapter.synthesize("mira", "Hello", queue=False)
+
+    assert voice["mode"] == "synthetic_wav"
+    assert voice["deferred_by_router"] is True
+    assert voice["router_holder"] == holder
+    if holder == "lmstudio":
+        class _OpenAIResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(self._payload).encode("utf-8")
+
+        def openai_open(req, **kwargs):
+            url = str(req.full_url)
+            if url.endswith("/status"):
+                return fake_open(req, **kwargs)
+            if url.endswith("/v1/models"):
+                return _OpenAIResp({"data": [{"id": "local-model"}]})
+            return _OpenAIResp(
+                {"choices": [{"message": {"content": "The Prism keeps the lanterns."}}]}
+            )
+
+        monkeypatch.setenv("VEIL_OPENAI_BASE_URL", "http://127.0.0.1:1234")
+        monkeypatch.setattr(LLM_MOD.urllib.request, "urlopen", openai_open)
+        llm = LLM_MOD.generate_agent_output("mira", "Hello")
+        assert llm["fallback"] is False
+        assert llm.get("deferred_by_router") is not True
+    else:
+        llm = LLM_MOD.generate_agent_output("mira", "Hello")
+        assert llm["fallback"] is True
+        assert llm["deferred_by_router"] is True
+        assert llm["router_holder"] == holder
+
+
+def test_openai_llm_defers_when_ollama_holds_gpu(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("VEIL_ROUTER_URL", "http://127.0.0.1:8795")
+    monkeypatch.setenv("VEIL_LLM_BACKEND", "openai")
+    monkeypatch.setattr(LLM_MOD.urllib.request, "urlopen", _router_status_opener("ollama"))
+    llm = LLM_MOD.generate_agent_output("mira", "Hello")
+    assert llm["fallback"] is True
+    assert llm["deferred_by_router"] is True
+    assert llm["router_holder"] == "ollama"

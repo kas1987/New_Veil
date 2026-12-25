@@ -246,6 +246,15 @@ def check_router_status(router_url: str | None = None, timeout: float = 1.5) -> 
         }
 
 
+def _allowed_llm_holders(backend: str) -> frozenset[str]:
+    """Holders that may share the adapter with the LLM backend Veil is calling."""
+    if backend == "openai":
+        return frozenset({"idle", "lmstudio"})
+    if backend == "ollama":
+        return frozenset({"idle", "ollama"})
+    return frozenset({"idle", "lmstudio", "ollama"})
+
+
 def generate_agent_output(
     agent_id: str,
     user_prompt: str | None = None,
@@ -255,14 +264,22 @@ def generate_agent_output(
     """Generate agent output via Ollama or LM Studio (OpenAI-compatible).
 
     Uses deterministic fallback when a configured Router cannot verify the
-    GPU holder, reports ComfyUI busy, or neither local LLM backend is reachable.
+    GPU holder, reports ComfyUI busy, another workload holds the adapter, or
+    neither local LLM backend is reachable.
     """
+    backend = os.environ.get("VEIL_LLM_BACKEND", "auto").strip().lower()
     router = check_router_status()
     holder = router["holder"]
-    if router["configured"] and (not router["ok"] or holder == "unknown" or router["comfy_busy"]):
+    allowed_holders = _allowed_llm_holders(backend)
+    holder_blocked = holder not in allowed_holders
+    if router["configured"] and (
+        not router["ok"] or holder == "unknown" or router["comfy_busy"] or holder_blocked
+    ):
         reason = "Router could not verify the GPU holder"
         if router["ok"] and router["comfy_busy"]:
             reason = "Router reports ComfyUI is busy"
+        elif router["ok"] and holder_blocked:
+            reason = f"Router holder is {holder}"
         fallback = _FALLBACK_TEMPLATE.format(agent_title=agent_id.title())
         return {
             "output": fallback,
@@ -281,7 +298,6 @@ def generate_agent_output(
         )
     chosen_model = model or DEFAULT_MODEL
     chosen_timeout = timeout if timeout is not None else DEFAULT_TIMEOUT
-    backend = os.environ.get("VEIL_LLM_BACKEND", "auto").strip().lower()
     last_err: Exception | None = None
 
     if backend != "openai":

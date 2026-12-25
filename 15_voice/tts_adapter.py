@@ -271,8 +271,13 @@ class VeilTTSAdapter:
 
         router = self.check_router_status()
         comfy_busy = router["ok"] and router["comfy_busy"]
+        # Chromatic Router holders are idle/comfy/lmstudio/ollama/training/mixed/unknown.
+        # Voice engines are not router workloads, so live TTS proceeds only on idle.
         deferred_by_router = router["configured"] and (
-            not router["ok"] or router["holder"] == "unknown" or comfy_busy
+            not router["ok"]
+            or router["holder"] == "unknown"
+            or comfy_busy
+            or router["holder"] != "idle"
         )
         live_resp: dict[str, Any] | None = None
         if comfy_busy:
