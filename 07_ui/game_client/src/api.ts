@@ -8,7 +8,11 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }))
-    throw new Error(err.detail || 'Request failed')
+    const detail =
+      err && typeof err === 'object' && 'detail' in err && (err as { detail?: unknown }).detail
+        ? String((err as { detail: unknown }).detail)
+        : res.statusText || 'Request failed'
+    throw new Error(detail)
   }
   return res.json() as Promise<T>
 }

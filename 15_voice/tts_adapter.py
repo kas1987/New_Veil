@@ -165,7 +165,13 @@ class VeilTTSAdapter:
             holder = data.get("holder")
             if not isinstance(holder, str) or not holder.strip():
                 holder = "unknown"
-            comfy_list = data.get("comfy") or []
+            comfy_raw = data.get("comfy")
+            if comfy_raw is None:
+                comfy_list = []
+            elif isinstance(comfy_raw, list):
+                comfy_list = comfy_raw
+            else:
+                raise ValueError("Router comfy status must be a JSON list")
             comfy_busy = holder in ("comfy", "mixed") or any(
                 isinstance(item, dict)
                 and (

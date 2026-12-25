@@ -123,6 +123,8 @@ def _ollama_classify(text: str, model: str, timeout: float) -> IntentLabel | Non
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
         return None
+    if not isinstance(data, dict):
+        return None
     raw = (data.get("response") or "").strip().lower()
     # Strip punctuation/quotes
     raw = re.sub(r"[^a-z]", "", raw)

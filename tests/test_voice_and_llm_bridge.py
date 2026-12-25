@@ -24,6 +24,8 @@ from server import create_app
 LLM_MOD = load_module("llm_provider", ROOT / "04_runtime" / "llm_provider.py")
 QUARANTINE_MOD = load_module("quarantine", ROOT / "05_alignment" / "quarantine.py")
 VOICE_PROV = load_module("voice_provider", ROOT / "04_runtime" / "voice_provider.py")
+IMAGE_PROV = load_module("image_provider", ROOT / "04_runtime" / "image_provider.py")
+INTENT_MOD = load_module("intent_classifier", ROOT / "04_runtime" / "intent_classifier.py")
 TTS_MOD = load_module("veil_tts_adapter", ROOT / "15_voice" / "tts_adapter.py")
 
 
@@ -440,3 +442,153 @@ def test_openai_llm_defers_when_ollama_holds_gpu(tmp_path: Path, monkeypatch) ->
     assert llm["fallback"] is True
     assert llm["deferred_by_router"] is True
     assert llm["router_holder"] == "ollama"
+
+
+class _JsonResp:
+    def __init__(self, payload) -> None:
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self) -> bytes:
+        if isinstance(self._payload, (bytes, bytearray)):
+            return bytes(self._payload)
+        if isinstance(self._payload, str):
+            return self._payload.encode("utf-8")
+        return json.dumps(self._payload).encode("utf-8")
+
+
+def test_router_malformed_comfy_field_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("VEIL_ROUTER_URL", "http://127.0.0.1:8795")
+    monkeypatch.setenv("VEIL_LLM_BACKEND", "openai")
+    monkeypatch.setenv("VEIL_TTS_URL", "http://127.0.0.1:8793")
+
+    def fake_open(req, timeout=0):
+        if str(req.full_url).endswith("/status"):
+            return _JsonResp(
+                {
+                    "holder": "idle",
+                    "released": True,
+                    "comfy": {"art": {"state": "busy", "running": 1}},
+                }
+            )
+        raise AssertionError(f"Unexpected live call after malformed Router comfy: {req.full_url}")
+
+    monkeypatch.setattr(LLM_MOD.urllib.request, "urlopen", fake_open)
+    status = LLM_MOD.check_router_status()
+    assert status["ok"] is False
+    assert status["holder"] == "unknown"
+
+    adapter = TTS_MOD.VeilTTSAdapter(
+        queue_path=tmp_path / "tts_queue.jsonl",
+        tts_url="http://127.0.0.1:8793",
+        router_url="http://127.0.0.1:8795",
+    )
+    tts_status = adapter.check_router_status()
+    assert tts_status["ok"] is False
+    assert tts_status["holder"] == "unknown"
+
+    llm = LLM_MOD.generate_agent_output("mira", "Hello")
+    assert llm["fallback"] is True
+    assert llm["deferred_by_router"] is True
+    assert llm["router_holder"] == "unknown"
+
+
+def test_llm_malformed_backend_payloads_fall_back(monkeypatch) -> None:
+    monkeypatch.delenv("VEIL_ROUTER_URL", raising=False)
+    monkeypatch.setenv("VEIL_LLM_BACKEND", "ollama")
+    monkeypatch.setattr(LLM_MOD.urllib.request, "urlopen", lambda *a, **k: _JsonResp([]))
+    ollama_out = LLM_MOD.generate_agent_output("mira", "Hello")
+    assert ollama_out["fallback"] is True
+    health = LLM_MOD.check_health()
+    assert health["ok"] is False
+
+    monkeypatch.setattr(
+        LLM_MOD.urllib.request,
+        "urlopen",
+        lambda *a, **k: _JsonResp({"models": ["qwen3:8b"]}),
+    )
+    health_strings = LLM_MOD.check_health()
+    assert health_strings["ok"] is True
+    assert health_strings["models"] == []
+
+    monkeypatch.setenv("VEIL_LLM_BACKEND", "openai")
+    monkeypatch.setenv("VEIL_OPENAI_BASE_URL", "http://127.0.0.1:1234")
+
+    def openai_bad_choices(req, timeout=0):
+        if str(req.full_url).endswith("/v1/models"):
+            return _JsonResp({"data": [{"id": "local-model"}]})
+        return _JsonResp({"choices": ["not-an-object"]})
+
+    monkeypatch.setattr(LLM_MOD.urllib.request, "urlopen", openai_bad_choices)
+    openai_out = LLM_MOD.generate_agent_output("mira", "Hello")
+    assert openai_out["fallback"] is True
+
+
+def test_voice_and_image_providers_fail_closed_on_malformed_or_busy_router(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(VOICE_PROV, "TTS_URL", "http://127.0.0.1:9911")
+    monkeypatch.setattr(VOICE_PROV, "TTS_QUEUE_PATH", tmp_path / "tts_queue.jsonl")
+    monkeypatch.setattr(IMAGE_PROV, "COMFYUI_URL", "http://127.0.0.1:8188")
+    monkeypatch.setattr(IMAGE_PROV, "PROMPT_QUEUE_PATH", tmp_path / "scene_prompts.jsonl")
+    monkeypatch.setenv("VEIL_ROUTER_URL", "http://127.0.0.1:8795")
+
+    def malformed_tts(req, timeout=0):
+        url = str(req.full_url)
+        if url.endswith("/status"):
+            return _JsonResp({"holder": "idle", "released": True, "comfy": []})
+        if url.endswith("/speak"):
+            return _JsonResp([])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(VOICE_PROV.urllib.request, "urlopen", malformed_tts)
+    voice = VOICE_PROV.generate_voice("mira", "Listen.")
+    assert voice["mode"] == "queued-only"
+    assert voice["live"] is None
+
+    def busy_router(req, timeout=0):
+        url = str(req.full_url)
+        if url.endswith("/status"):
+            return _JsonResp({"holder": "lmstudio", "released": False, "comfy": []})
+        raise AssertionError(f"Live GPU/TTS call while holder=lmstudio: {url}")
+
+    monkeypatch.setattr(VOICE_PROV.urllib.request, "urlopen", busy_router)
+    monkeypatch.setattr(IMAGE_PROV.urllib.request, "urlopen", busy_router)
+    deferred_voice = VOICE_PROV.generate_voice("mira", "Listen.")
+    assert deferred_voice["mode"] == "queued-only"
+    deferred_image = IMAGE_PROV.generate_scene_image("mira")
+    assert deferred_image["mode"] == "queued-only"
+    assert deferred_image["live"] is None
+
+    def idle_comfy_list(req, timeout=0):
+        url = str(req.full_url)
+        if url.endswith("/status"):
+            return _JsonResp({"holder": "idle", "released": True, "comfy": []})
+        if url.endswith("/prompt"):
+            return _JsonResp([])
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(IMAGE_PROV.urllib.request, "urlopen", idle_comfy_list)
+    malformed_image = IMAGE_PROV.generate_scene_image("mira")
+    assert malformed_image["mode"] == "queued-only"
+    assert malformed_image["live"] is None
+
+
+def test_intent_classifier_malformed_ollama_payload_falls_back(monkeypatch) -> None:
+    monkeypatch.setattr(INTENT_MOD.urllib.request, "urlopen", lambda *a, **k: _JsonResp([]))
+    result = INTENT_MOD.classify_intent("What lies beyond the lanterns?", use_llm=True)
+    assert result["source"] == "heuristic"
+    assert result["label"] in {
+        "curious",
+        "challenging",
+        "shallow",
+        "deep",
+        "emotional",
+        "hostile",
+        "unclear",
+    }

@@ -23,8 +23,11 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from veil_loader import load_module
+
 _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
+_LLM_MOD = load_module("llm_provider", _HERE / "llm_provider.py")
 
 COMFYUI_URL = os.environ.get("VEIL_COMFYUI_URL", "").strip()
 PROMPT_QUEUE_PATH = _ROOT / "06_logs" / "scene_prompts.jsonl"
@@ -192,8 +195,10 @@ def _comfyui_submit(prompt: dict, timeout: float = 5.0) -> dict | None:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
         return {"status": "submitted", "prompt_id": prompt["prompt_id"], "comfy": data}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, TypeError, ValueError):
         return None
 
 
@@ -207,7 +212,15 @@ def generate_scene_image(
     prompt = build_scene_prompt(agent_id, district, veil_state, extra_tags)
     # Always queue so we have an audit trail even when live submission succeeds.
     queue_result = _queue_prompt(prompt)
-    live_result = _comfyui_submit(prompt) if COMFYUI_URL else None
+    live_result = None
+    if COMFYUI_URL:
+        router = _LLM_MOD.check_router_status()
+        allowed_holders = {"idle", "comfy"}
+        deferred_by_router = router["configured"] and (
+            not router["ok"] or router["holder"] not in allowed_holders
+        )
+        if not deferred_by_router:
+            live_result = _comfyui_submit(prompt)
     return {
         "prompt": prompt,
         "queue": queue_result,

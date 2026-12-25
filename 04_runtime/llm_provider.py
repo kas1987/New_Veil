@@ -103,9 +103,26 @@ def check_health(base_url: str | None = None, timeout: float = 5.0) -> dict:
         req = urllib.request.Request(url, headers=request_headers())
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+        if not isinstance(data, dict):
+            raise ValueError("Ollama tags payload must be a JSON object")
+        raw_models = data.get("models", [])
+        if not isinstance(raw_models, list):
+            raise ValueError("Ollama tags models must be a JSON list")
+        models = [
+            m.get("name", "")
+            for m in raw_models
+            if isinstance(m, dict) and m.get("name")
+        ]
         return {"ok": True, "base_url": resolved, "models": models, "error": ""}
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as e:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as e:
         return {"ok": False, "base_url": resolved, "models": [], "error": str(e)}
 
 
@@ -119,9 +136,26 @@ def check_openai_health(base_url: str | None = None, timeout: float = 3.0) -> di
         req = urllib.request.Request(url, headers=request_headers())
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        models = [m.get("id", "") for m in data.get("data", []) if m.get("id")]
+        if not isinstance(data, dict):
+            raise ValueError("OpenAI-compatible models payload must be a JSON object")
+        raw_models = data.get("data", [])
+        if not isinstance(raw_models, list):
+            raise ValueError("OpenAI-compatible models data must be a JSON list")
+        models = [
+            m.get("id", "")
+            for m in raw_models
+            if isinstance(m, dict) and m.get("id")
+        ]
         return {"ok": True, "base_url": resolved, "models": models, "error": ""}
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as e:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as e:
         return {"ok": False, "base_url": resolved, "models": [], "error": str(e)}
 
 
@@ -143,6 +177,8 @@ def _ollama_generate(prompt: str, system: str, model: str, timeout: float) -> st
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Ollama generate payload must be a JSON object")
     return (data.get("response") or "").strip()
 
 
@@ -189,9 +225,17 @@ def _openai_generate(
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("OpenAI-compatible chat payload must be a JSON object")
     choices = data.get("choices") or []
+    if not isinstance(choices, list):
+        raise ValueError("OpenAI-compatible chat choices must be a JSON list")
     first = choices[0] if choices else {}
+    if not isinstance(first, dict):
+        raise ValueError("OpenAI-compatible chat choice must be a JSON object")
     msg = first.get("message") or {}
+    if not isinstance(msg, dict):
+        raise ValueError("OpenAI-compatible chat message must be a JSON object")
     text = (msg.get("content") or first.get("text") or "").strip()
     return text, chosen
 
@@ -216,7 +260,13 @@ def check_router_status(router_url: str | None = None, timeout: float = 1.5) -> 
         holder = data.get("holder")
         if not isinstance(holder, str) or not holder.strip():
             holder = "unknown"
-        comfy_list = data.get("comfy") or []
+        comfy_raw = data.get("comfy")
+        if comfy_raw is None:
+            comfy_list = []
+        elif isinstance(comfy_raw, list):
+            comfy_list = comfy_raw
+        else:
+            raise ValueError("Router comfy status must be a JSON list")
         comfy_busy = holder in ("comfy", "mixed") or any(
             isinstance(item, dict)
             and (
@@ -306,7 +356,15 @@ def generate_agent_output(
             if not text:
                 raise RuntimeError("empty response from Ollama")
             return {"output": text, "model": chosen_model, "fallback": False, "backend": "ollama"}
-        except (urllib.error.URLError, TimeoutError, RuntimeError, OSError, ValueError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            RuntimeError,
+            OSError,
+            TypeError,
+            ValueError,
+            AttributeError,
+        ) as exc:
             last_err = exc
             if backend == "ollama":
                 fallback = _FALLBACK_TEMPLATE.format(agent_title=agent_id.title())
@@ -317,7 +375,15 @@ def generate_agent_output(
         if not text:
             raise RuntimeError("empty response from OpenAI-compatible backend")
         return {"output": text, "model": used_model, "fallback": False, "backend": "openai"}
-    except (urllib.error.URLError, TimeoutError, RuntimeError, OSError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        RuntimeError,
+        OSError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
         err = exc if last_err is None else f"{last_err}; openai: {exc}"
         fallback = _FALLBACK_TEMPLATE.format(agent_title=agent_id.title())
         return {

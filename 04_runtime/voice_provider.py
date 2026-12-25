@@ -25,6 +25,7 @@ _HERE = Path(__file__).resolve().parent
 _ROOT = _HERE.parent
 
 persona_router = load_module("persona_router_voice", _HERE / "persona_router.py")
+_LLM_MOD = load_module("llm_provider", _HERE / "llm_provider.py")
 
 TTS_URL = os.environ.get("VEIL_TTS_URL", "").strip()
 TTS_QUEUE_PATH = _ROOT / "06_logs" / "tts_queue.jsonl"
@@ -245,13 +246,15 @@ def _tts_submit(req: dict, timeout: float = 5.0) -> dict | None:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
         return {
             "status": "submitted",
             "request_id": req["request_id"],
             "tts": data,
             "audio_path": _extract_audio_ref(data),
         }
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, TypeError, ValueError):
         return None
 
 
@@ -273,7 +276,16 @@ def generate_voice(
         emotional_depth=emotional_depth,
     )
     queue_result = _queue_request(req)
-    live_result = _tts_submit(req) if TTS_URL else None
+    live_result = None
+    if TTS_URL:
+        router = _LLM_MOD.check_router_status()
+        deferred_by_router = router["configured"] and (
+            not router["ok"]
+            or router["holder"] != "idle"
+            or router.get("comfy_busy")
+        )
+        if not deferred_by_router:
+            live_result = _tts_submit(req)
     return {
         "request": req,
         "queue": queue_result,
