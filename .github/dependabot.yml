@@ -33,3 +33,9 @@ updates:
           - "vitest"
           - "@vitest/*"
           - "@vitejs/*"
+      react-stack:
+        patterns:
+          - "react"
+          - "react-dom"
+          - "@types/react"
+          - "@types/react-dom"
